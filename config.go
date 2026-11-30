@@ -13,7 +13,8 @@ import (
 // retain msg's single-room and explicit WebSocket override capabilities.
 type AccountConfig struct {
 	JID           string `json:"jid"`
-	Password      string `json:"password"`
+	Password      string `json:"password,omitempty"`
+	PasswordFile  string `json:"passwordFile,omitempty"`
 	Owner         string `json:"owner,omitempty"`
 	Service       string `json:"service,omitempty"`
 	Room          string `json:"room,omitempty"`
@@ -125,11 +126,15 @@ func loadConfig() (*Config, error) {
 		return nil, err
 	}
 	a := file.Accounts[name]
-	if a.JID == "" || a.Password == "" {
-		return nil, fmt.Errorf("%s: account %q must set jid and password", configPath(), name)
+	if a.JID == "" {
+		return nil, fmt.Errorf("%s: account %q must set jid", configPath(), name)
+	}
+	password, err := a.resolvePassword(configPath())
+	if err != nil {
+		return nil, fmt.Errorf("%s: account %q: %w", configPath(), name, err)
 	}
 	cfg := &Config{
-		JID: a.JID, Password: a.Password, To: a.Owner,
+		JID: a.JID, Password: password, To: a.Owner,
 		Server: strings.TrimPrefix(a.Service, "xmpp://"),
 		Room:   a.Room, Nick: a.Nick, UploadService: a.UploadService,
 		WebSocket: a.WebSocketURL,
@@ -142,6 +147,47 @@ func loadConfig() (*Config, error) {
 		cfg.Nick = strings.SplitN(cfg.JID, "@", 2)[0]
 	}
 	return cfg, nil
+}
+
+// resolvePassword is used only for the selected account and leaves the file
+// config untouched so saving it never copies the resolved secret into JSON.
+func (a AccountConfig) resolvePassword(configPath string) (string, error) {
+	if a.PasswordFile == "" {
+		if a.Password == "" {
+			return "", fmt.Errorf("must set password or passwordFile")
+		}
+		return a.Password, nil
+	}
+	if a.Password != "" {
+		return "", fmt.Errorf("set only one of password and passwordFile")
+	}
+	path := a.PasswordFile
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(filepath.Dir(configPath), path)
+	}
+	// Follow symlinks so secret managers can rotate their targets. Reject
+	// directories and special files such as FIFOs before trying to read them.
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("reading passwordFile: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("passwordFile %q must be a regular file", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("reading passwordFile: %w", err)
+	}
+	password := string(data)
+	if strings.HasSuffix(password, "\r\n") {
+		password = strings.TrimSuffix(password, "\r\n")
+	} else {
+		password = strings.TrimSuffix(password, "\n")
+	}
+	if password == "" {
+		return "", fmt.Errorf("passwordFile %q is empty", path)
+	}
+	return password, nil
 }
 
 // stageJSONAccount prepares a protected replacement before any remote side

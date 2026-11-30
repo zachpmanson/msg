@@ -119,8 +119,8 @@ func TestJSONErrorsNeverFallback(t *testing.T) {
 		{"empty accounts", `{"accounts":{}}`, "", "not found"},
 		{"no default", `{"accounts":{"droid":{"jid":"d@example.com","password":"s"}}}`, "", "not found"},
 		{"unknown explicit", `{"accounts":{"default":{"jid":"d@example.com","password":"s"}}}`, "unknown", "not found"},
-		{"missing jid", `{"accounts":{"default":{"password":"s"}}}`, "", "jid and password"},
-		{"missing password", `{"accounts":{"default":{"jid":"d@example.com"}}}`, "", "jid and password"},
+		{"missing jid", `{"accounts":{"default":{"password":"s"}}}`, "", "must set jid"},
+		{"missing password", `{"accounts":{"default":{"jid":"d@example.com"}}}`, "", "must set password or passwordFile"},
 		{"blank alias", `{"accounts":{"default":{}},"accountAliases":{" ":"default"}}`, "", "must not be blank"},
 		{"shadow alias", `{"accounts":{"default":{}},"accountAliases":{"default":"default"}}`, "", "conflicts"},
 		{"dangling alias", `{"accounts":{"default":{}},"accountAliases":{"robot":"missing"}}`, "", "unknown account"},
@@ -209,7 +209,8 @@ func TestLegacyDiscovery(t *testing.T) {
 func TestAddJSONAccountPreservesConfig(t *testing.T) {
 	dir := configTestDir(t)
 	path := filepath.Join(dir, "config.json")
-	writeTestConfig(t, path, `{"accounts":{"default":{"jid":"bot@example.com","password":"old","extra":{"keep":true}}},"accountAliases":{"primary":"default"},"future":{"keep":true}}`)
+	writeTestConfig(t, filepath.Join(dir, "existing.secret"), "do-not-write-this-into-json\n")
+	writeTestConfig(t, path, `{"accounts":{"default":{"jid":"bot@example.com","passwordFile":"existing.secret","extra":{"keep":true}}},"accountAliases":{"primary":"default"},"future":{"keep":true}}`)
 	newAccount := AccountConfig{JID: "droid@example.net", Password: "new"}
 	if err := addJSONAccount("droid", newAccount); err != nil {
 		t.Fatal(err)
@@ -229,6 +230,17 @@ func TestAddJSONAccountPreservesConfig(t *testing.T) {
 	}
 	if !strings.Contains(string(root["accounts"]), `"extra"`) || !strings.Contains(string(root["future"]), `true`) || !strings.Contains(string(root["accountAliases"]), `"primary"`) {
 		t.Fatalf("fields lost: %s", b)
+	}
+	var existing AccountConfig
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(root["accounts"], &entries); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(entries["default"], &existing); err != nil {
+		t.Fatal(err)
+	}
+	if existing.PasswordFile != "existing.secret" || existing.Password != "" || strings.Contains(string(b), "do-not-write-this-into-json") {
+		t.Fatal("config write did not preserve the file reference without copying the secret")
 	}
 	if err := addJSONAccount("default", newAccount); err == nil {
 		t.Fatal("must not overwrite existing account")
