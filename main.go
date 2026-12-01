@@ -140,6 +140,8 @@ func usage(w io.Writer) {
   msg check                     print unread messages received since the last check,
                                  as [time] from [thread T] [sid S]: body (thread
                                  and sid only when the message has them)
+  msg check --follow            stream new inbox records as JSON lines without
+                                 advancing the cursor or sending read receipts
   msg check --since <ts|date>   one-shot: print messages since an RFC3339 timestamp
                                  or YYYY-MM-DD date, instead of the persisted cursor
   msg check --in <seconds>      declare when the next check is expected, so presence
@@ -770,11 +772,14 @@ func lastMarkableMessage(inboxPath string) (incoming, bool, error) {
 //	                                messages and the no-new-messages heartbeat).
 func cmdCheck(args []string) error {
 	var sinceSpec string
-	var receiptsOff bool
+	var receiptsOff, follow, oneShotOption bool
 	inSeconds := -1
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
+		case "--follow":
+			follow = true
 		case "--since":
+			oneShotOption = true
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("--since requires a value")
@@ -783,6 +788,7 @@ func cmdCheck(args []string) error {
 		case "--no-receipt":
 			receiptsOff = true
 		case "--in":
+			oneShotOption = true
 			i++
 			if i >= len(args) {
 				return fmt.Errorf("--in requires a value")
@@ -796,9 +802,17 @@ func cmdCheck(args []string) error {
 			return fmt.Errorf("unknown check argument %q", args[i])
 		}
 	}
+	inboxPath, _ := dataFile("inbox.jsonl")
+	if follow {
+		if oneShotOption {
+			return fmt.Errorf("check --follow cannot be combined with --since or --in")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return followInbox(ctx, inboxPath, os.Stdout)
+	}
 	touchLastPoll(inSeconds)
 
-	inboxPath, _ := dataFile("inbox.jsonl")
 	cursorPath, _ := dataFile(".inbox.cursor")
 
 	f, err := os.Open(inboxPath)

@@ -65,3 +65,26 @@ An empty result or two non-empty password fields is an error. Only the selected
 account's password file is read; account aliases, inline passwords and legacy
 `.env` configs still work. Keep the password file readable only by the users or
 services that need it.
+
+## Follow incoming messages
+
+With `msg listen` already running for the same account, run:
+
+```sh
+msg --as my-account check --follow | jq --unbuffered -c .
+```
+
+Follow starts at the end of the inbox, ignoring existing messages and any
+record already in progress. It checks for new data every 100 ms and writes
+one JSON object per complete inbox record without waiting for more records.
+This uses the listener’s JSONL format, including IDs, reactions and attachment
+fields when present. If the inbox does not yet exist, follow waits for it and
+reads it from the beginning. It drains an old file before switching to a
+replacement and starts at the beginning on replacement or detected truncation.
+Incomplete records are never emitted or joined across files. A malformed
+complete record or one larger than 1 MiB stops the stream with an error on stderr.
+
+Follow does not read or advance the one-shot cursor, send receipts, change
+presence, or start a listener. `--since` and `--in` are not supported in this
+mode; `--no-receipt` is redundant. Press Ctrl-C to stop. Plain `msg check`
+is unchanged.
