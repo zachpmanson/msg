@@ -131,24 +131,61 @@ func cmdRegister(args []string) error {
 		fmt.Printf("registered %s@%s, updated %s (fill in owner before use)\n", name, api.Host, path)
 		return nil
 	}
-	if err := registerAccount(ctx, api, name, password); err != nil {
-		return err
-	}
-
 	envPath := filepath.Join(dataDir(), ".env."+name)
-	if _, err := os.Stat(envPath); err == nil {
-		fmt.Printf("registered %s@%s, but %s already exists — not overwriting. Password: %s\n", name, api.Host, envPath, password)
-		return nil
+	if _, err := os.Lstat(envPath); !os.IsNotExist(err) {
+		return fmt.Errorf("%s already exists or cannot be checked; not registering %s@%s", envPath, name, api.Host)
 	}
-
-	contents := fmt.Sprintf(`XMPP_JID=%s@%s
-XMPP_PASSWORD=%s
-XMPP_TO=%s
-`, name, api.Host, password, "")
-	if err := os.WriteFile(envPath, []byte(contents), 0600); err != nil {
-		return fmt.Errorf("registered %s@%s but failed to write %s: %w", name, api.Host, envPath, err)
+	staged, err := stageEnvAccount(name+"@"+api.Host, password)
+	if err != nil {
+		return fmt.Errorf("preparing registration config before provisioning: %w", err)
 	}
-
+	if err := registerAccount(ctx, api, name, password); err != nil {
+		// Do not include server errors: a response might echo the password.
+		return fmt.Errorf("registration failed or outcome uncertain; recovery config retained at %s (contains credentials; verify remote account before retrying)", staged)
+	}
+	if err := commitNoClobber(staged, envPath); err != nil {
+		return fmt.Errorf("registered %s@%s but failed to write %s; recovery config retained at %s (contains credentials)", name, api.Host, envPath, staged)
+	}
 	fmt.Printf("registered %s@%s, wrote %s (fill in XMPP_TO before use)\n", name, api.Host, envPath)
+	return nil
+}
+
+// stageEnvAccount writes a private legacy dotenv candidate before any remote
+// side effect. The caller owns the staged file: retain it after uncertain
+// provisioning or commit failures so the credentials remain recoverable.
+func stageEnvAccount(jid, password string) (staged string, err error) {
+	f, err := os.CreateTemp(dataDir(), ".msg-env-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			os.Remove(f.Name())
+		}
+	}()
+	if _, err = fmt.Fprintf(f, "XMPP_JID=%s\nXMPP_PASSWORD=%s\nXMPP_TO=\n", jid, password); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return "", err
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	return f.Name(), nil
+}
+
+// commitNoClobber atomically publishes staged at path, failing rather than
+// replacing a file that appeared after the preflight check.
+func commitNoClobber(staged, path string) error {
+	if err := os.Link(staged, path); err != nil {
+		if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
+			return err
+		}
+		// Filesystems without hard links fall back to a plain rename.
+		return os.Rename(staged, path)
+	}
+	os.Remove(staged)
 	return nil
 }

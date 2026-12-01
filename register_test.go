@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -199,6 +200,124 @@ func TestJSONRegistrationRecovery(t *testing.T) {
 				if readErr != nil || string(after) != original {
 					t.Fatalf("original config changed: %v", readErr)
 				}
+			}
+		})
+	}
+}
+
+// captureOutput runs fn with stdout and stderr redirected, returning both.
+func captureOutput(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOut, oldErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = w, w
+	done := make(chan []byte)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- b
+	}()
+	fnErr := fn()
+	os.Stdout, os.Stderr = oldOut, oldErr
+	w.Close()
+	out := <-done
+	r.Close()
+	return string(out), fnErr
+}
+
+func TestLegacyRegistrationNeverExposesPassword(t *testing.T) {
+	for _, outcome := range []string{"success", "existing dotenv", "API error", "commit failure"} {
+		t.Run(outcome, func(t *testing.T) {
+			if os.Geteuid() == 0 && outcome == "commit failure" {
+				t.Skip("permissions test requires non-root user")
+			}
+			dir := configTestDir(t)
+			t.Cleanup(func() { os.Chmod(dir, 0700) })
+			envPath := filepath.Join(dir, ".env.newbot")
+			const stale = "XMPP_JID=newbot@example.com\nXMPP_PASSWORD=stale\n"
+			if outcome == "existing dotenv" {
+				writeTestConfig(t, envPath, stale)
+			}
+			calls := 0
+			generated := ""
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				var request map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+				}
+				generated = request["password"]
+				pending, _ := filepath.Glob(filepath.Join(dir, ".msg-env-*"))
+				if len(pending) != 1 {
+					t.Errorf("staged dotenv files before API = %d", len(pending))
+				}
+				switch outcome {
+				case "API error":
+					w.WriteHeader(http.StatusInternalServerError)
+					w.Write([]byte(generated))
+					return
+				case "commit failure":
+					if err := os.Chmod(dir, 0500); err != nil {
+						t.Error(err)
+					}
+				}
+				w.Write([]byte(`{"status":"ok"}`))
+			}))
+			defer srv.Close()
+			writeTestConfig(t, filepath.Join(dir, ".env"), "XMPP_API_URL="+srv.URL+"\nXMPP_API_USER=admin@example.com\nXMPP_API_PASSWORD=api-secret\n")
+
+			output, err := captureOutput(t, func() error { return cmdRegister([]string{"newbot"}) })
+			os.Chmod(dir, 0700)
+
+			if generated != "" && (strings.Contains(output, generated) || err != nil && strings.Contains(err.Error(), generated)) {
+				t.Fatal("generated password appeared in output or error")
+			}
+			if outcome == "success" && err != nil || outcome != "success" && err == nil {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			pending, _ := filepath.Glob(filepath.Join(dir, ".msg-env-*"))
+			switch outcome {
+			case "existing dotenv":
+				if calls != 0 || len(pending) != 0 {
+					t.Fatalf("conflict must be detected before provisioning: calls=%d staged=%d", calls, len(pending))
+				}
+				if raw, _ := os.ReadFile(envPath); string(raw) != stale {
+					t.Fatal("existing dotenv changed")
+				}
+				return
+			case "success":
+				if len(pending) != 0 {
+					t.Fatal("successful registration left staging file")
+				}
+				info, statErr := os.Stat(envPath)
+				if statErr != nil || info.Mode().Perm() != 0600 {
+					t.Fatalf("dotenv permissions: %v, %v", info, statErr)
+				}
+				account = "newbot"
+				cfg, loadErr := loadConfig()
+				if loadErr != nil || cfg.JID != "newbot@example.com" || cfg.Password != generated {
+					t.Fatalf("registered account not loadable: %v", loadErr)
+				}
+				return
+			}
+			if calls != 1 || len(generated) != 32 {
+				t.Fatalf("calls=%d generated password length=%d", calls, len(generated))
+			}
+			if _, statErr := os.Lstat(envPath); !os.IsNotExist(statErr) {
+				t.Fatalf("dotenv written despite failure: %v", statErr)
+			}
+			if len(pending) != 1 || !strings.Contains(err.Error(), pending[0]) {
+				t.Fatalf("error must report the single recovery file: %v", err)
+			}
+			info, statErr := os.Stat(pending[0])
+			if statErr != nil || info.Mode().Perm() != 0600 {
+				t.Fatalf("recovery permissions: %v, %v", info, statErr)
+			}
+			vals, loadErr := loadEnv(pending[0])
+			if loadErr != nil || vals["XMPP_PASSWORD"] != generated || vals["XMPP_JID"] != "newbot@example.com" {
+				t.Fatal("generated credentials not recoverable")
 			}
 		})
 	}
