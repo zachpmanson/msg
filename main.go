@@ -126,7 +126,8 @@ func usage(w io.Writer) {
                                  in .env) and save credentials to config.json
                                  when present, otherwise .env.<name>
   msg listen                    run the daemon that logs incoming messages in the
-                                 foreground (also joins XMPP_ROOM, if set)
+                                 foreground (also joins XMPP_ROOM, if set); it
+                                 reconnects indefinitely if the server goes away
   msg listen --background        run the listen daemon detached; it outlives the
                                  shell and logs to listen.log (alias: -b)
   msg listen --no-last-activity   omit idle presence and refuse last-activity IQs
@@ -136,7 +137,8 @@ func usage(w io.Writer) {
   msg check --in <seconds>      declare when the next check is expected, so presence
                                  stays "available" for about that long
   msg check --no-receipt        skip sending read-receipt markers for this check
-  msg status                    show whether the listen daemon is running
+  msg status                    show whether the listen daemon is running, and
+                                 whether it is connected or reconnecting
   msg stop                      stop the listen daemon
 
 --as <account>   select an account from config.json (or legacy .env.<account>)
@@ -922,12 +924,13 @@ func spawnListenBackground(listenArgs []string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to start background daemon: %w", err)
 	}
+	pid := cmd.Process.Pid
 	// Detach: don't wait on the child, let it outlive us.
 	if err := cmd.Process.Release(); err != nil {
 		return err
 	}
 
-	fmt.Printf("listen daemon started in background (pid %d); logging to %s\n", cmd.Process.Pid, logPath)
+	fmt.Printf("listen daemon started in background (pid %d); logging to %s\n", pid, logPath)
 	fmt.Println("check status with `msg status`, stop with `msg stop`")
 	return nil
 }
@@ -970,6 +973,9 @@ func cmdListen(args []string) error {
 		return err
 	}
 	defer os.Remove(pidPath)
+	statePath, _ := dataFile(".listen.state")
+	status := listenStatus{path: statePath, now: time.Now}
+	defer os.Remove(statePath)
 
 	inboxPath, _ := dataFile("inbox.jsonl")
 	inbox, err := os.OpenFile(inboxPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
@@ -1007,7 +1013,7 @@ func cmdListen(args []string) error {
 		lastSeenPath: lastSeenPath,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := listenContext()
 	defer stop()
 
 	if cfg.To != "" {
@@ -1035,11 +1041,19 @@ func cmdListen(args []string) error {
 	started := time.Now()
 	activityFn := func() time.Time { return lastActivity(started, time.Now()) }
 	announced := false
-	backoff := time.Second
+	backoff := newReconnectBackoff()
+	everConnected := false
 	for {
+		var connectedAt time.Time
 		err := listen(ctx, cfg, func(m incoming) {
 			state.process(ctx, m)
 		}, func(session *xmpp.Session) {
+			connectedAt = time.Now()
+			status.connected()
+			if everConnected {
+				logf(os.Stderr, "reconnected as %s", cfg.JID)
+			}
+			everConnected = true
 			if announced {
 				return
 			}
@@ -1056,17 +1070,46 @@ func cmdListen(args []string) error {
 			}
 		}, claudePresence, activityFn, activityEnabled)
 		if ctx.Err() != nil {
+			logf(os.Stderr, "listen daemon stopping: %v", context.Cause(ctx))
 			return nil
 		}
-		fmt.Fprintf(os.Stderr, "connection lost: %v; reconnecting in %s\n", err, backoff)
+		if shouldGiveUp(err, everConnected) {
+			logf(os.Stderr, "listen daemon exiting: server rejected the credentials for %s: %v", cfg.JID, err)
+			return fmt.Errorf("authentication failed for %s: %w", cfg.JID, err)
+		}
+		if !connectedAt.IsZero() && time.Since(connectedAt) >= stableSession {
+			backoff.Reset()
+		}
+		wait := backoff.Next()
+		status.reconnecting(backoff.attempt, wait, err)
+		logf(os.Stderr, "connection lost: %v; reconnecting in %s", err, wait.Round(100*time.Millisecond))
 		select {
 		case <-ctx.Done():
+			logf(os.Stderr, "listen daemon stopping: %v", context.Cause(ctx))
 			return nil
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
-		if backoff < 30*time.Second {
-			backoff *= 2
+	}
+}
+
+// listenContext is canceled by SIGINT or SIGTERM, with the signal as its
+// cause so the daemon can log why it stopped. SIGHUP and SIGPIPE are ignored
+// so the daemon outlives the shell that started it and any pipe it logs to.
+func listenContext() (context.Context, func()) {
+	signal.Ignore(syscall.SIGHUP, syscall.SIGPIPE)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case sig := <-sigs:
+			cancel(fmt.Errorf("received %v", sig))
+		case <-ctx.Done():
 		}
+	}()
+	return ctx, func() {
+		signal.Stop(sigs)
+		cancel(context.Canceled)
 	}
 }
 
@@ -1088,6 +1131,10 @@ func cmdStatus() error {
 	pidPath, _ := dataFile(".listen.pid")
 	if pid, ok := runningPID(pidPath); ok {
 		fmt.Printf("listen daemon running (pid %d)\n", pid)
+		statePath, _ := dataFile(".listen.state")
+		if line := (listenStatus{path: statePath}).read(); line != "" {
+			fmt.Println(line)
+		}
 	} else {
 		fmt.Println("listen daemon not running")
 	}
