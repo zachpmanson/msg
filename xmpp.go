@@ -120,6 +120,22 @@ type bufConn struct {
 
 func (c *bufConn) Read(b []byte) (int, error) { return c.r.Read(b) }
 
+// dialWithDeadline dials target and leaves a connectTimeout deadline on the
+// connection, which the caller clears once the stream is negotiated.
+func dialWithDeadline(ctx context.Context, target string) (net.Conn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	conn, err := proxyDial(dialCtx, target)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(connectTimeout)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 // connect dials and negotiates an XMPP client session for the given account.
 func connect(ctx context.Context, cfg *Config) (*xmpp.Session, jid.JID, error) {
 	j, err := jid.Parse(cfg.JID)
@@ -149,7 +165,7 @@ func connect(ctx context.Context, cfg *Config) (*xmpp.Session, jid.JID, error) {
 		}
 
 		// 1. TCP (possibly through an HTTP CONNECT proxy).
-		rawConn, err := proxyDial(ctx, host+":"+port)
+		rawConn, err := dialWithDeadline(ctx, host+":"+port)
 		if err != nil {
 			return nil, jid.JID{}, fmt.Errorf("tcp dial for websocket: %w", err)
 		}
@@ -197,6 +213,7 @@ func connect(ctx context.Context, cfg *Config) (*xmpp.Session, jid.JID, error) {
 			wsConn.Close()
 			return nil, jid.JID{}, fmt.Errorf("websocket/xmpp session: %w", err)
 		}
+		rawConn.SetDeadline(time.Time{})
 		return session, j, nil
 	}
 
@@ -205,14 +222,16 @@ func connect(ctx context.Context, cfg *Config) (*xmpp.Session, jid.JID, error) {
 		target = j.Domain().String() + ":5222"
 	}
 
-	conn, err := proxyDial(ctx, target)
+	conn, err := dialWithDeadline(ctx, target)
 	if err != nil {
 		return nil, jid.JID{}, fmt.Errorf("dialing %s: %w", target, err)
 	}
 	session, err := xmpp.NewClientSession(ctx, j, conn, features...)
 	if err != nil {
+		conn.Close()
 		return nil, jid.JID{}, err
 	}
+	conn.SetDeadline(time.Time{})
 	return session, j, nil
 }
 
