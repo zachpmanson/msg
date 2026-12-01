@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"mellium.im/xmlstream"
@@ -32,7 +33,23 @@ func recordActivity(now time.Time) {
 	}
 }
 
+// writeActivity publishes now unless the record already holds a later,
+// non-future time, so concurrent invocations finishing out of order never move
+// last activity backwards. A per-account lock serializes publications.
 func writeActivity(path string, now time.Time) error {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	if existing, ok := readActivity(path); ok && !existing.Before(now) && !existing.After(time.Now()) {
+		return nil
+	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".msg-activity-*")
 	if err != nil {
 		return err
@@ -52,17 +69,28 @@ func writeActivity(path string, now time.Time) error {
 // lastActivity falls back to daemon startup if there is no usable record. The
 // caller retains that fallback across reconnects. Never infer activity from
 // incoming messages, receipts, presence refreshes, or last_seen_time (MAM).
-func lastActivity(fallback, now time.Time) time.Time {
+// clock is sampled after the read, so a record another invocation published
+// just before the read is never mistaken for a future time.
+func lastActivity(fallback time.Time, clock func() time.Time) time.Time {
 	path, _ := dataFile("last_activity")
-	if b, err := os.ReadFile(path); err == nil {
-		if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b))); err == nil && !ts.After(now) {
-			return ts
-		}
+	ts, ok := readActivity(path)
+	now := clock()
+	if ok && !ts.After(now) {
+		return ts
 	}
 	if fallback.After(now) {
 		return now
 	}
 	return fallback
+}
+
+func readActivity(path string) (time.Time, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return time.Time{}, false
+	}
+	ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b)))
+	return ts, err == nil
 }
 
 func activitySeconds(since, now time.Time) int64 {

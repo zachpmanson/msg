@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"time"
 
 	"mellium.im/xmlstream"
+	"mellium.im/xmpp"
+	"mellium.im/xmpp/jid"
 	"mellium.im/xmpp/stream"
 )
 
@@ -124,5 +128,28 @@ func TestListenStatusReportsConnectionState(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Connecting (and reconnecting) must never message contacts or rooms:
+// presence already announces that the listener is up.
+func TestListenConnectedSendsNothing(t *testing.T) {
+	var wire bytes.Buffer
+	session, err := xmpp.NewSession(context.Background(), jid.MustParse("example.com"), jid.MustParse("bot@example.com/msg"), &wire, xmpp.Ready, xmpp.NewNegotiator(func(*xmpp.Session, *xmpp.StreamConfig) xmpp.StreamConfig { return xmpp.StreamConfig{} }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := listenStatus{path: filepath.Join(t.TempDir(), ".listen.state"), now: time.Now}
+	everConnected := false
+	var connectedAt time.Time
+	onConnected := listenConnected(status, "bot@example.com", &everConnected, &connectedAt)
+	for i := 0; i < 3; i++ {
+		onConnected(session)
+	}
+	if wire.Len() != 0 {
+		t.Fatalf("connecting sent stanzas: %q", wire.String())
+	}
+	if !everConnected || connectedAt.IsZero() || !strings.HasPrefix(status.read(), "connected since") {
+		t.Fatalf("connection not recorded: ever=%v at=%v state=%q", everConnected, connectedAt, status.read())
 	}
 }
