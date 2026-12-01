@@ -1039,36 +1039,14 @@ func cmdListen(args []string) error {
 	// Retain the fallback across connection attempts: reconnecting is not
 	// user activity. Persisted activity from another invocation takes priority.
 	started := time.Now()
-	activityFn := func() time.Time { return lastActivity(started, time.Now()) }
-	announced := false
+	activityFn := func() time.Time { return lastActivity(started, time.Now) }
 	backoff := newReconnectBackoff()
 	everConnected := false
 	for {
 		var connectedAt time.Time
 		err := listen(ctx, cfg, func(m incoming) {
 			state.process(ctx, m)
-		}, func(session *xmpp.Session) {
-			connectedAt = time.Now()
-			status.connected()
-			if everConnected {
-				logf(os.Stderr, "reconnected as %s", cfg.JID)
-			}
-			everConnected = true
-			if announced {
-				return
-			}
-			announced = true
-			// Room listeners join silently; keep the announcement for direct chats only.
-			if cfg.Room != "" {
-				return
-			}
-			if cfg.To == "" {
-				return
-			}
-			if err := sendOnSession(ctx, session, cfg.To, "listening for your replies now."); err != nil {
-				fmt.Fprintf(os.Stderr, "failed to send listening announcement: %v\n", err)
-			}
-		}, claudePresence, activityFn, activityEnabled)
+		}, listenConnected(status, cfg.JID, &everConnected, &connectedAt), claudePresence, activityFn, activityEnabled)
 		if ctx.Err() != nil {
 			logf(os.Stderr, "listen daemon stopping: %v", context.Cause(ctx))
 			return nil
@@ -1089,6 +1067,19 @@ func cmdListen(args []string) error {
 			return nil
 		case <-time.After(wait):
 		}
+	}
+}
+
+// listenConnected records each (re)connection. It sends nothing to contacts or
+// rooms: presence already tells them the listener is available.
+func listenConnected(status listenStatus, jid string, everConnected *bool, connectedAt *time.Time) func(*xmpp.Session) {
+	return func(*xmpp.Session) {
+		*connectedAt = time.Now()
+		status.connected()
+		if *everConnected {
+			logf(os.Stderr, "reconnected as %s", jid)
+		}
+		*everConnected = true
 	}
 }
 

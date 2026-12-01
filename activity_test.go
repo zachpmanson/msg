@@ -28,7 +28,7 @@ func TestActivityClock(t *testing.T) {
 	account = "clock-test"
 	now := activityTestNow
 	fallback := now.Add(-time.Minute)
-	if got := lastActivity(fallback, now); !got.Equal(fallback) {
+	if got := lastActivity(fallback, fixedClock(now)); !got.Equal(fallback) {
 		t.Fatalf("missing record: got %v, want %v", got, fallback)
 	}
 	path, _ := dataFile("last_activity")
@@ -36,24 +36,27 @@ func TestActivityClock(t *testing.T) {
 		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if got := lastActivity(fallback, now); !got.Equal(fallback) {
+		if got := lastActivity(fallback, fixedClock(now)); !got.Equal(fallback) {
 			t.Errorf("invalid record %q: got %v", raw, got)
 		}
 	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
 	since := now.Add(-time.Hour - 500*time.Millisecond)
 	recordActivity(since)
-	if got := lastActivity(fallback, now); !got.Equal(since) {
+	if got := lastActivity(fallback, fixedClock(now)); !got.Equal(since) {
 		t.Fatalf("persisted activity: got %v, want %v", got, since)
 	}
 	if got := activitySeconds(since, now); got != 3600 {
 		t.Fatalf("elapsed seconds = %d", got)
 	}
 	// Refreshes and reconnects use the same record, not a new activity time.
-	if got := lastActivity(now, now.Add(time.Minute)); !got.Equal(since) {
+	if got := lastActivity(now, fixedClock(now.Add(time.Minute))); !got.Equal(since) {
 		t.Fatalf("reconnect reset activity: %v", got)
 	}
 	account = "another-account"
-	if got := lastActivity(fallback, now); !got.Equal(fallback) {
+	if got := lastActivity(fallback, fixedClock(now)); !got.Equal(fallback) {
 		t.Fatalf("activity leaked between accounts: %v", got)
 	}
 	for _, since := range []time.Time{time.Time{}, now.Add(time.Hour)} {
@@ -69,7 +72,7 @@ func TestIdleActivityTransitions(t *testing.T) {
 	recordActivity(started)
 	for _, age := range []time.Duration{idleThreshold - time.Second, idleThreshold, idleThreshold + presenceRefresh} {
 		now := started.Add(age)
-		since := lastActivity(started, now)
+		since := lastActivity(started, fixedClock(now))
 		idle := idleElement(since, now, true)
 		if (idle != nil) != (age >= idleThreshold) {
 			t.Fatalf("incorrect idle transition after %v: %+v", age, idle)
@@ -83,7 +86,7 @@ func TestIdleActivityTransitions(t *testing.T) {
 	}
 	now := started.Add(time.Hour)
 	recordActivity(now)
-	since := lastActivity(started, now)
+	since := lastActivity(started, fixedClock(now))
 	if idleElement(since, now, true) != nil || activitySeconds(since, now) != 0 {
 		t.Fatal("renewed activity did not clear idle and reset elapsed seconds")
 	}
@@ -94,7 +97,7 @@ func TestCheckRecordsActualActivityNotDeadline(t *testing.T) {
 	before := time.Now()
 	touchLastPoll(3600)
 	after := time.Now()
-	got := lastActivity(time.Time{}, after)
+	got := lastActivity(time.Time{}, fixedClock(after))
 	if got.Before(before) || got.After(after) {
 		t.Fatalf("check did not record real activity: %v outside %v..%v", got, before, after)
 	}
