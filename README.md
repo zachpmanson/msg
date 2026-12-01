@@ -6,12 +6,41 @@ Supports:
 - multi-user chats
 - presence status
 - read reciepts
-- reactions
+- reactions and replies
+- threads
 - file uploads
 - whitelisting JIDs
 - multiple accounts
 - JSON structured output
 - registering accounts on ejabberd API
+
+## Threads, replies and message IDs
+
+`msg check` shows a message's thread and, in a room, the ID the room gave it:
+
+```
+[2026-12-01T14:11:25Z] lobby@muc.example/alice [thread 1733040000.123456] [sid 1796134285143309]: hello
+```
+
+- `[thread …]` is the message's `<thread>` ([RFC 6121 §5.2.5](https://www.rfc-editor.org/rfc/rfc6121#section-5.2.5)),
+  with ` parent …` when it has one. Bridges such as
+  [slackjaw](https://github.com/zachpmanson/slackjaw) set it to the Slack
+  thread. Send into a thread with `--thread <id>` on `msg send`, `msg room`,
+  `msg send-file` and `msg room-file`.
+- `[sid …]` is the room's `<stanza-id>` ([XEP-0359](https://xmpp.org/extensions/xep-0359.html)).
+  It is only recorded when the room itself set it, which needs message
+  archiving (MAM) on the room. Room reactions and replies reference this ID,
+  not the sender's `id`, as XEP-0444 and XEP-0461 require.
+- `msg react <emoji> --room` reacts to the latest room message by its sid,
+  falling back to its `id`. `--id <sid or id>` picks a message instead.
+- `msg room --reply <sid or id> "<text>"` (or `msg send --reply`) replies
+  ([XEP-0461](https://xmpp.org/extensions/xep-0461.html)) to that inbox
+  message. The reply quotes it for clients without reply support
+  ([XEP-0428](https://xmpp.org/extensions/xep-0428.html)) and joins its
+  thread unless `--thread` is given.
+
+The inbox JSON adds `thread`, `thread_parent` and `stanza_id` only when a
+message has them.
 
 ## Account passwords
 

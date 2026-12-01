@@ -114,12 +114,18 @@ func usage(w io.Writer) {
   msg --help                    show this help and exit (alias: -h)
   msg send "<text>" [to-jid]   send a direct message (defaults to XMPP_TO from .env)
   msg room "<text>"             send a groupchat message to XMPP_ROOM
+      --thread <id>             (send, room, send-file, room-file) send in this
+                                 thread: the value msg check shows as [thread …]
+      --reply <id>              (send, room) reply (XEP-0461) to the inbox message
+                                 with this sid or id, quoting it; joins its thread
   msg typing [to-jid]           send a "composing" chat state (defaults to XMPP_TO)
   msg typing --room             send a "composing" chat state to XMPP_ROOM
   msg send-file <path> [to-jid] upload a file (XEP-0363) and message the link
   msg room-file <path>          upload a file and post the link to XMPP_ROOM
   msg react <emoji> [to-jid]    react (XEP-0444) to the latest message from to-jid
-  msg react <emoji> --room      react to the latest message in XMPP_ROOM
+  msg react <emoji> --room      react to the latest message in XMPP_ROOM, by the
+                                 room's stanza-id (sid) when it has one
+      --id <id>                 react to this message (sid or id) instead
   msg register <name> [password]
                                  provision a new persona account via ejabberd's
                                  HTTP Admin API (needs XMPP_API_URL/USER/PASSWORD
@@ -131,7 +137,9 @@ func usage(w io.Writer) {
   msg listen --background        run the listen daemon detached; it outlives the
                                  shell and logs to listen.log (alias: -b)
   msg listen --no-last-activity   omit idle presence and refuse last-activity IQs
-  msg check                     print unread messages received since the last check
+  msg check                     print unread messages received since the last check,
+                                 as [time] from [thread T] [sid S]: body (thread
+                                 and sid only when the message has them)
   msg check --since <ts|date>   one-shot: print messages since an RFC3339 timestamp
                                  or YYYY-MM-DD date, instead of the persisted cursor
   msg check --in <seconds>      declare when the next check is expected, so presence
@@ -194,17 +202,107 @@ func extractAccountFlag(args []string) ([]string, error) {
 	return out, nil
 }
 
+// takeFlag removes "--name <value>" or "--name=<value>" from args and
+// returns its value ("" if absent) and the remaining args.
+func takeFlag(args []string, name string) (string, []string, error) {
+	out := make([]string, 0, len(args))
+	var value string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == name:
+			if i+1 >= len(args) || args[i+1] == "" {
+				return "", nil, fmt.Errorf("%s requires a value", name)
+			}
+			value = args[i+1]
+			i++
+		case strings.HasPrefix(a, name+"="):
+			value = strings.TrimPrefix(a, name+"=")
+			if value == "" {
+				return "", nil, fmt.Errorf("%s requires a value", name)
+			}
+		default:
+			out = append(out, a)
+		}
+	}
+	return value, out, nil
+}
+
+// messageFlags takes --thread and --reply from args.
+func messageFlags(args []string) (thread, replyID string, rest []string, err error) {
+	thread, rest, err = takeFlag(args, "--thread")
+	if err != nil {
+		return "", "", nil, err
+	}
+	replyID, rest, err = takeFlag(rest, "--reply")
+	return thread, replyID, rest, err
+}
+
+// resolveMessageOpts looks up replyID among the inbox messages from
+// matchPrefix. A reply joins the replied-to message's thread unless thread
+// is given.
+func resolveMessageOpts(thread, replyID, matchPrefix string, room bool) (messageOpts, error) {
+	opts := messageOpts{Thread: thread}
+	if replyID == "" {
+		return opts, nil
+	}
+	inboxPath, _ := dataFile("inbox.jsonl")
+	m, ok, err := findInboxMessage(inboxPath, matchPrefix, replyID)
+	if err != nil {
+		return messageOpts{}, err
+	}
+	if !ok {
+		return messageOpts{}, fmt.Errorf("--reply %s: no message with that sid or id from %s in the inbox", replyID, matchPrefix)
+	}
+	opts.Reply = replyTo(m, room)
+	if opts.Thread == "" {
+		opts.Thread = m.Thread
+	}
+	return opts, nil
+}
+
+// replyTo builds the XEP-0461 reference to m. In a room it names the
+// sender's occupant JID and the room's stanza-id; in a direct chat, the
+// sender's bare JID and its message id.
+func replyTo(m incoming, room bool) *replyTarget {
+	nick := m.From
+	if slash := strings.IndexByte(nick, '/'); slash >= 0 {
+		if room {
+			nick = nick[slash+1:]
+		} else {
+			nick = nick[:slash]
+		}
+	}
+	if room {
+		return &replyTarget{To: m.From, ID: messageRef(m, true), Nick: nick, Quote: m.Body}
+	}
+	return &replyTarget{To: nick, ID: m.ID, Nick: nick, Quote: m.Body}
+}
+
+// messageRef is the id other clients know m by: the room's stanza-id for a
+// room message that has one, otherwise the sender's id.
+func messageRef(m incoming, room bool) string {
+	if room && m.StanzaID != "" {
+		return m.StanzaID
+	}
+	return m.ID
+}
+
 func cmdSend(args []string) error {
 	if len(args) >= 1 && (args[0] == "--help" || args[0] == "-h") {
-		fmt.Fprintln(os.Stderr, "usage: msg send \"<text>\" [to-jid]")
+		fmt.Fprintln(os.Stderr, "usage: msg send [--thread <id>] [--reply <id>] \"<text>\" [to-jid]")
 		return nil
-	}
-	if len(args) < 1 {
-		return fmt.Errorf("usage: msg send \"<text>\" [to-jid]")
 	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
+	}
+	thread, replyID, args, err := messageFlags(args)
+	if err != nil {
+		return err
+	}
+	if len(args) < 1 {
+		return fmt.Errorf("usage: msg send [--thread <id>] [--reply <id>] \"<text>\" [to-jid]")
 	}
 	body := args[0]
 	to := cfg.To
@@ -214,10 +312,14 @@ func cmdSend(args []string) error {
 	if to == "" {
 		return fmt.Errorf("no recipient given and XMPP_TO not set in .env")
 	}
+	opts, err := resolveMessageOpts(thread, replyID, to, false)
+	if err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := sendMessage(ctx, cfg, to, body); err != nil {
+	if err := sendMessage(ctx, cfg, to, body, opts); err != nil {
 		return err
 	}
 	fmt.Printf("sent to %s: %s\n", to, body)
@@ -225,18 +327,29 @@ func cmdSend(args []string) error {
 }
 
 func cmdRoom(args []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("usage: msg room \"<text>\"")
-	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
+	if cfg.Room == "" {
+		return fmt.Errorf("XMPP_ROOM is not set in .env")
+	}
+	thread, replyID, args, err := messageFlags(args)
+	if err != nil {
+		return err
+	}
+	if len(args) < 1 {
+		return fmt.Errorf("usage: msg room [--thread <id>] [--reply <id>] \"<text>\"")
+	}
 	body := args[0]
+	opts, err := resolveMessageOpts(thread, replyID, cfg.Room, true)
+	if err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := sendRoomMessage(ctx, cfg, body); err != nil {
+	if err := sendRoomMessage(ctx, cfg, body, opts); err != nil {
 		return err
 	}
 	fmt.Printf("sent to room %s: %s\n", cfg.Room, body)
@@ -280,8 +393,12 @@ func cmdTyping(args []string) error {
 // cmdSendFile uploads a file via XEP-0363 and messages the resulting link
 // to a direct chat (defaults to XMPP_TO).
 func cmdSendFile(args []string) error {
+	thread, args, err := takeFlag(args, "--thread")
+	if err != nil {
+		return err
+	}
 	if len(args) < 1 {
-		return fmt.Errorf("usage: msg send-file <path> [to-jid]")
+		return fmt.Errorf("usage: msg send-file [--thread <id>] <path> [to-jid]")
 	}
 	cfg, err := loadConfig()
 	if err != nil {
@@ -298,7 +415,7 @@ func cmdSendFile(args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	getURL, err := sendFile(ctx, cfg, path, to)
+	getURL, err := sendFile(ctx, cfg, path, to, thread)
 	if err != nil {
 		return err
 	}
@@ -309,8 +426,12 @@ func cmdSendFile(args []string) error {
 // cmdRoomFile uploads a file via XEP-0363 and posts the resulting link to
 // XMPP_ROOM.
 func cmdRoomFile(args []string) error {
+	thread, args, err := takeFlag(args, "--thread")
+	if err != nil {
+		return err
+	}
 	if len(args) < 1 {
-		return fmt.Errorf("usage: msg room-file <path>")
+		return fmt.Errorf("usage: msg room-file [--thread <id>] <path>")
 	}
 	cfg, err := loadConfig()
 	if err != nil {
@@ -319,7 +440,7 @@ func cmdRoomFile(args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	getURL, err := sendRoomFile(ctx, cfg, args[0])
+	getURL, err := sendRoomFile(ctx, cfg, args[0], thread)
 	if err != nil {
 		return err
 	}
@@ -328,11 +449,16 @@ func cmdRoomFile(args []string) error {
 }
 
 // cmdReact reacts (XEP-0444) to the most recent inbox message from the
-// target (a direct contact's JID, or XMPP_ROOM with --room), since XMPP
-// message IDs aren't otherwise convenient to type by hand.
+// target (a direct contact's JID, or XMPP_ROOM with --room), or to the
+// message given by --id. In a room it reacts by the room's stanza-id, which
+// XEP-0444 requires there, falling back to the sender's id.
 func cmdReact(args []string) error {
+	pick, args, err := takeFlag(args, "--id")
+	if err != nil {
+		return err
+	}
 	if len(args) < 1 {
-		return fmt.Errorf("usage: msg react <emoji> [to-jid|--room]")
+		return fmt.Errorf("usage: msg react <emoji> [to-jid|--room] [--id <id>]")
 	}
 	cfg, err := loadConfig()
 	if err != nil {
@@ -354,12 +480,23 @@ func cmdReact(args []string) error {
 	}
 
 	inboxPath, _ := dataFile("inbox.jsonl")
-	targetID, err := lastMessageIDFrom(inboxPath, matchPrefix)
-	if err != nil {
-		return err
-	}
-	if targetID == "" {
-		return fmt.Errorf("no message with an id found from %s in the inbox", matchPrefix)
+	var targetID string
+	if pick != "" {
+		targetID = pick
+		if m, ok, err := findInboxMessage(inboxPath, matchPrefix, pick); err != nil {
+			return err
+		} else if ok {
+			targetID = messageRef(m, room)
+		}
+	} else {
+		m, ok, err := lastMessageFrom(inboxPath, matchPrefix, room)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("no message with an id found from %s in the inbox", matchPrefix)
+		}
+		targetID = messageRef(m, room)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -378,22 +515,19 @@ func cmdReact(args []string) error {
 	return nil
 }
 
-// lastMessageIDFrom scans the inbox for the most recent message whose From
-// starts with matchPrefix (a bare JID for direct chats, or the room JID for
-// groupchat) and returns its stanza ID, or "" if none has one.
-func lastMessageIDFrom(inboxPath, matchPrefix string) (string, error) {
+// readInbox calls fn for each parseable inbox entry, oldest first.
+func readInbox(inboxPath string, fn func(incoming)) error {
 	f, err := os.Open(inboxPath)
 	if os.IsNotExist(err) {
-		return "", fmt.Errorf("inbox empty; is the listen daemon running? see `msg status`")
+		return fmt.Errorf("inbox empty; is the listen daemon running? see `msg status`")
 	}
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	var lastID string
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
@@ -403,12 +537,57 @@ func lastMessageIDFrom(inboxPath, matchPrefix string) (string, error) {
 		if err := json.Unmarshal([]byte(line), &m); err != nil {
 			continue
 		}
-		if m.ID == "" || !strings.HasPrefix(m.From, matchPrefix) {
-			continue
-		}
-		lastID = m.ID
+		fn(m)
 	}
-	return lastID, scanner.Err()
+	return scanner.Err()
+}
+
+// lastMessageFrom returns the most recent inbox message (not a reaction)
+// whose From starts with matchPrefix (a bare JID for direct chats, or the
+// room JID for groupchat) and that can be referenced by an id.
+func lastMessageFrom(inboxPath, matchPrefix string, room bool) (incoming, bool, error) {
+	var last incoming
+	found := false
+	err := readInbox(inboxPath, func(m incoming) {
+		if m.ReactionToID != "" || messageRef(m, room) == "" || !strings.HasPrefix(m.From, matchPrefix) {
+			return
+		}
+		last, found = m, true
+	})
+	return last, found, err
+}
+
+// findInboxMessage returns the most recent inbox message from matchPrefix
+// whose stanza-id or id is id.
+func findInboxMessage(inboxPath, matchPrefix, id string) (incoming, bool, error) {
+	var last incoming
+	found := false
+	err := readInbox(inboxPath, func(m incoming) {
+		if m.ReactionToID != "" || !strings.HasPrefix(m.From, matchPrefix) {
+			return
+		}
+		if m.StanzaID == id || m.ID == id {
+			last, found = m, true
+		}
+	})
+	return last, found, err
+}
+
+// messageTags is the compact "[thread …] [sid …]" shown after the sender in
+// `msg check`, so an agent can copy them into --thread, --reply or --id.
+func messageTags(m incoming) string {
+	var tags string
+	if m.Thread != "" {
+		tags += " [thread " + m.Thread
+		if m.ThreadParent != "" {
+			tags += " parent " + m.ThreadParent
+		}
+		tags += "]"
+	}
+	if m.StanzaID != "" {
+		tags += " [sid " + m.StanzaID + "]"
+	}
+	return tags
 }
 
 func cmdDisco(args []string) error {
@@ -672,11 +851,11 @@ func cmdCheck(args []string) error {
 			continue
 		}
 		if m.ReactionToID != "" {
-			fmt.Printf("[%s] %s reacted %s to %s\n", m.Time, m.From, strings.Join(m.Reactions, " "), m.ReactionToID)
+			fmt.Printf("[%s] %s%s reacted %s to %s\n", m.Time, m.From, messageTags(m), strings.Join(m.Reactions, " "), m.ReactionToID)
 			count++
 			continue
 		}
-		fmt.Printf("[%s] %s: %s\n", m.Time, m.From, m.Body)
+		fmt.Printf("[%s] %s%s: %s\n", m.Time, m.From, messageTags(m), m.Body)
 		if m.AttachmentPath != "" {
 			fmt.Printf("    [attachment saved to %s]\n", m.AttachmentPath)
 		} else if m.AttachmentURL != "" {
@@ -832,12 +1011,12 @@ type listenState struct {
 // downloads any attachment, appends to the inbox, and advances the
 // last-seen-time marker used to seed the next MAM backfill.
 func (s *listenState) process(ctx context.Context, m incoming) {
-	if m.ID != "" {
-		if s.seenIDs[m.ID] {
+	if key := dedupKey(m); key != "" {
+		if s.seenIDs[key] {
 			return
 		}
-		s.seenIDs[m.ID] = true
-		fmt.Fprintln(s.seenIDsFile, m.ID)
+		s.seenIDs[key] = true
+		fmt.Fprintln(s.seenIDsFile, key)
 	}
 
 	if m.AttachmentURL != "" && len(s.uploadHosts) > 0 {
@@ -857,6 +1036,18 @@ func (s *listenState) process(ctx context.Context, m incoming) {
 			fmt.Fprintf(os.Stderr, "failed to persist last-seen time: %v\n", err)
 		}
 	}
+}
+
+// dedupKey identifies m across history replays: the sender's id, or the
+// room's stanza-id for a room message sent without one.
+func dedupKey(m incoming) string {
+	if m.ID != "" {
+		return m.ID
+	}
+	if m.StanzaID != "" {
+		return "sid:" + m.StanzaID
+	}
+	return ""
 }
 
 // maxSeenIDs bounds the seen-message log so it doesn't grow forever; past
