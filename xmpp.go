@@ -14,8 +14,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	xnetws "golang.org/x/net/websocket"
 
@@ -45,6 +47,8 @@ type activeState struct {
 
 const reactionsNS = "urn:xmpp:reactions:0"
 const mamNS = "urn:xmpp:mam:2"
+const stanzaIDNS = "urn:xmpp:sid:0"
+const replyNS = "urn:xmpp:reply:0"
 
 // newID generates a random stanza id, used to correlate delivery receipts
 // (XEP-0184) with the message they acknowledge.
@@ -236,7 +240,7 @@ func connect(ctx context.Context, cfg *Config) (*xmpp.Session, jid.JID, error) {
 }
 
 // sendMessage connects, sends a single chat message, and disconnects.
-func sendMessage(ctx context.Context, cfg *Config, to, body string) error {
+func sendMessage(ctx context.Context, cfg *Config, to, body string, opts messageOpts) error {
 	session, _, err := connect(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
@@ -250,12 +254,13 @@ func sendMessage(ctx context.Context, cfg *Config, to, body string) error {
 		}))
 	}()
 
-	return sendOnSession(ctx, session, to, body)
+	_, err = encodeMessage(ctx, session, to, body, stanza.ChatMessage, opts)
+	return err
 }
 
 // sendOnSession sends a one-to-one chat message over an already-connected session.
 func sendOnSession(ctx context.Context, session *xmpp.Session, to, body string) error {
-	_, err := encodeMessage(ctx, session, to, body, stanza.ChatMessage)
+	_, err := encodeMessage(ctx, session, to, body, stanza.ChatMessage, messageOpts{})
 	return err
 }
 
@@ -307,7 +312,7 @@ func sendRoomTyping(ctx context.Context, cfg *Config) error {
 
 // sendRoomMessage joins cfg.Room (if not already joined) and sends body as a
 // groupchat message to it, then disconnects.
-func sendRoomMessage(ctx context.Context, cfg *Config, body string) error {
+func sendRoomMessage(ctx context.Context, cfg *Config, body string, opts messageOpts) error {
 	if cfg.Room == "" {
 		return fmt.Errorf("XMPP_ROOM is not set in .env")
 	}
@@ -331,7 +336,7 @@ func sendRoomMessage(ctx context.Context, cfg *Config, body string) error {
 	// MUC implementations reject messages sent before the join is acked.
 	time.Sleep(500 * time.Millisecond)
 
-	_, err = encodeMessage(ctx, session, cfg.Room, body, stanza.GroupChatMessage)
+	_, err = encodeMessage(ctx, session, cfg.Room, body, stanza.GroupChatMessage, opts)
 	return err
 }
 
@@ -394,41 +399,120 @@ type receiptRequest struct {
 	XMLName xml.Name `xml:"urn:xmpp:receipts request"`
 }
 
+// messageOpts carries the optional thread and reply for an outgoing message.
+type messageOpts struct {
+	// Thread is the RFC 6121 <thread> value, e.g. a bridged Slack thread
+	// timestamp; empty sends no <thread>.
+	Thread string
+	// Reply, if set, makes the message a XEP-0461 reply with a XEP-0428
+	// fallback quote prepended to the body.
+	Reply *replyTarget
+}
+
+// replyTarget identifies the message being replied to. In a room, ID must
+// be the room's stanza-id and To the sender's occupant JID. Nick and Quote
+// build the fallback line for clients without XEP-0461.
+type replyTarget struct {
+	To    string
+	ID    string
+	Nick  string
+	Quote string
+}
+
+type replyX struct {
+	XMLName xml.Name `xml:"urn:xmpp:reply:0 reply"`
+	To      string   `xml:"to,attr,omitempty"`
+	ID      string   `xml:"id,attr"`
+}
+
+type fallbackBody struct {
+	XMLName xml.Name `xml:"body"`
+	Start   int      `xml:"start,attr"`
+	End     int      `xml:"end,attr"`
+}
+
+type fallbackX struct {
+	XMLName xml.Name     `xml:"urn:xmpp:fallback:0 fallback"`
+	For     string       `xml:"for,attr"`
+	Body    fallbackBody `xml:"body"`
+}
+
+// quotedReplyLength caps how many characters of the replied-to message are quoted.
+const quotedReplyLength = 60
+
+// replyQuote is the fallback line shown by clients without XEP-0461: the
+// first non-quote line of the original, shortened, as "> nick: text\n".
+func replyQuote(nick, text string) string {
+	var line string
+	for _, l := range strings.Split(text, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if line == "" {
+			line = l
+		}
+		if !strings.HasPrefix(l, ">") {
+			line = l
+			break
+		}
+	}
+	if r := []rune(line); len(r) > quotedReplyLength {
+		line = strings.TrimRight(string(r[:quotedReplyLength]), " \t") + "…"
+	}
+	if nick == "" {
+		return "> " + line + "\n"
+	}
+	return "> " + nick + ": " + line + "\n"
+}
+
+// outgoingMessage is a message stanza as encoded by encodeMessage and
+// encodeFileMessage.
+type outgoingMessage struct {
+	stanza.Message
+	Body     string          `xml:"body"`
+	Thread   string          `xml:"thread,omitempty"`
+	OOB      *oobX           `xml:"x,omitempty"`
+	Reply    *replyX         `xml:"reply,omitempty"`
+	Fallback *fallbackX      `xml:"fallback,omitempty"`
+	Active   *activeState    `xml:"active,omitempty"`
+	Request  *receiptRequest `xml:"request,omitempty"`
+}
+
+// buildMessage assembles a message stanza. Direct chats also request a
+// delivery receipt (XEP-0184) and mark the chat active (XEP-0085); XEP-0184
+// says receipts don't apply to groupchat.
+func buildMessage(to jid.JID, id, body string, typ stanza.MessageType, opts messageOpts) outgoingMessage {
+	msg := outgoingMessage{
+		Message: stanza.Message{ID: id, To: to, Type: typ},
+		Body:    body,
+		Thread:  opts.Thread,
+	}
+	if typ == stanza.ChatMessage {
+		msg.Request = &receiptRequest{}
+		msg.Active = &activeState{}
+	}
+	if r := opts.Reply; r != nil {
+		quote := replyQuote(r.Nick, r.Quote)
+		msg.Body = quote + body
+		msg.Reply = &replyX{To: r.To, ID: r.ID}
+		msg.Fallback = &fallbackX{For: replyNS, Body: fallbackBody{Start: 0, End: utf8.RuneCountInString(quote)}}
+	}
+	return msg
+}
+
 // encodeMessage sends a single message stanza of the given type, returning
 // its stanza id (used to correlate an eventual delivery receipt).
-func encodeMessage(ctx context.Context, session *xmpp.Session, to, body string, typ stanza.MessageType) (string, error) {
+func encodeMessage(ctx context.Context, session *xmpp.Session, to, body string, typ stanza.MessageType, opts messageOpts) (string, error) {
 	toJID, err := jid.Parse(to)
 	if err != nil {
 		return "", fmt.Errorf("invalid recipient %q: %w", to, err)
 	}
 
-	var req *receiptRequest
-	var active *activeState
-	if typ == stanza.ChatMessage {
-		req = &receiptRequest{}
-		active = &activeState{}
-	}
-
 	id := newID()
-	msg := struct {
-		stanza.Message
-		Body    string          `xml:"body"`
-		Active  *activeState    `xml:"active,omitempty"`
-		Request *receiptRequest `xml:"request,omitempty"`
-	}{
-		Message: stanza.Message{
-			ID:   id,
-			To:   toJID,
-			Type: typ,
-		},
-		Body:    body,
-		Active:  active,
-		Request: req,
-	}
-
 	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	return id, session.Encode(sendCtx, msg)
+	return id, session.Encode(sendCtx, buildMessage(toJID, id, body, typ, opts))
 }
 
 // sendChatState sends a XEP-0085 chat state notification (e.g. "composing")
@@ -540,6 +624,85 @@ type incoming struct {
 	// reaction message always replaces, not adds to, the sender's prior one).
 	ReactionToID string   `json:"reaction_to_id,omitempty"`
 	Reactions    []string `json:"reactions,omitempty"`
+	// Thread and ThreadParent are the RFC 6121 <thread> value and its
+	// optional parent attribute.
+	Thread       string `json:"thread,omitempty"`
+	ThreadParent string `json:"thread_parent,omitempty"`
+	// StanzaID is the XEP-0359 id a room assigned to a groupchat message.
+	// XEP-0444 reactions and XEP-0461 replies in a room must reference it
+	// rather than the sender's ID.
+	StanzaID string `json:"stanza_id,omitempty"`
+}
+
+// messageMeta is the thread and room-assigned id carried by a message.
+type messageMeta struct {
+	Thread       string
+	ThreadParent string
+	StanzaID     string
+}
+
+// parseMessageMeta reads the <thread> and, for a groupchat message, the
+// <stanza-id> the room itself set, from the direct children of a message
+// (children holds the tokens inside <message>). A stanza-id whose "by" is
+// not the room the message came from is ignored: senders can add their own.
+func parseMessageMeta(children []xml.Token, from, typ string) messageMeta {
+	var meta messageMeta
+	depth := 0
+	for i := 0; i < len(children); i++ {
+		switch tok := children[i].(type) {
+		case xml.EndElement:
+			depth--
+			if depth < 0 {
+				return meta
+			}
+		case xml.StartElement:
+			if depth == 0 {
+				switch {
+				case tok.Name.Local == "thread" && isClientNS(tok.Name.Space) && meta.Thread == "":
+					var text strings.Builder
+					for j := i + 1; j < len(children); j++ {
+						cd, ok := children[j].(xml.CharData)
+						if !ok {
+							break
+						}
+						text.Write(cd)
+					}
+					meta.Thread = strings.TrimSpace(text.String())
+					meta.ThreadParent = attrVal(tok.Attr, "parent")
+				case tok.Name.Local == "stanza-id" && tok.Name.Space == stanzaIDNS && meta.StanzaID == "":
+					if typ == string(stanza.GroupChatMessage) && sameBareJID(attrVal(tok.Attr, "by"), from) {
+						meta.StanzaID = attrVal(tok.Attr, "id")
+					}
+				}
+			}
+			depth++
+		}
+	}
+	return meta
+}
+
+func isClientNS(space string) bool {
+	return space == "" || space == stanza.NSClient || space == stanza.NSServer
+}
+
+// sameBareJID reports whether a and b are valid JIDs with the same bare JID.
+func sameBareJID(a, b string) bool {
+	ja, err := jid.Parse(a)
+	if err != nil {
+		return false
+	}
+	jb, err := jid.Parse(b)
+	if err != nil {
+		return false
+	}
+	return ja.Bare().Equal(jb.Bare())
+}
+
+func (m incoming) withMeta(meta messageMeta) incoming {
+	m.Thread = meta.Thread
+	m.ThreadParent = meta.ThreadParent
+	m.StanzaID = meta.StanzaID
+	return m
 }
 
 // presenceRefresh is a small interval, well under the ~60-90s cadence an
@@ -660,6 +823,7 @@ func listen(ctx context.Context, cfg *Config, onMsg func(incoming), onConnected 
 				}
 			}
 
+			meta := parseMessageMeta(toks, from, attrVal(start.Attr, "type"))
 			if se, ok := findElement(toks, reactionsNS, "reactions"); ok {
 				onMsg(incoming{
 					Time:         time.Now().UTC().Format(time.RFC3339),
@@ -668,7 +832,7 @@ func listen(ctx context.Context, cfg *Config, onMsg func(incoming), onConnected 
 					Type:         attrVal(start.Attr, "type"),
 					ReactionToID: attrVal(se.Attr, "id"),
 					Reactions:    extractReactions(toks),
-				})
+				}.withMeta(meta))
 				return nil
 			}
 
@@ -684,7 +848,7 @@ func listen(ctx context.Context, cfg *Config, onMsg func(incoming), onConnected 
 					Type:          attrVal(start.Attr, "type"),
 					Markable:      markable,
 					AttachmentURL: attachmentURL,
-				})
+				}.withMeta(meta))
 			}
 			return nil
 		}))
@@ -858,36 +1022,14 @@ type oobX struct {
 // encodeFileMessage sends a message whose body and XEP-0066 <x/> both point
 // at fileURL, so recipients see it as a file/image attachment rather than
 // a plain link.
-func encodeFileMessage(ctx context.Context, session *xmpp.Session, to, fileURL string, typ stanza.MessageType) error {
+func encodeFileMessage(ctx context.Context, session *xmpp.Session, to, fileURL string, typ stanza.MessageType, thread string) error {
 	toJID, err := jid.Parse(to)
 	if err != nil {
 		return fmt.Errorf("invalid recipient %q: %w", to, err)
 	}
 
-	var req *receiptRequest
-	var active *activeState
-	if typ == stanza.ChatMessage {
-		req = &receiptRequest{}
-		active = &activeState{}
-	}
-
-	msg := struct {
-		stanza.Message
-		Body    string          `xml:"body"`
-		OOB     oobX            `xml:"x"`
-		Active  *activeState    `xml:"active,omitempty"`
-		Request *receiptRequest `xml:"request,omitempty"`
-	}{
-		Message: stanza.Message{
-			ID:   newID(),
-			To:   toJID,
-			Type: typ,
-		},
-		Body:    fileURL,
-		OOB:     oobX{URL: fileURL},
-		Active:  active,
-		Request: req,
-	}
+	msg := buildMessage(toJID, newID(), fileURL, typ, messageOpts{Thread: thread})
+	msg.OOB = &oobX{URL: fileURL}
 
 	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -973,7 +1115,7 @@ func sendRoomReaction(ctx context.Context, cfg *Config, targetID, emoji string) 
 
 // sendFile uploads the file at path (XEP-0363) and messages the resulting
 // URL to to, then disconnects.
-func sendFile(ctx context.Context, cfg *Config, path, to string) (string, error) {
+func sendFile(ctx context.Context, cfg *Config, path, to, thread string) (string, error) {
 	session, _, err := connect(ctx, cfg)
 	if err != nil {
 		return "", fmt.Errorf("connect: %w", err)
@@ -991,14 +1133,14 @@ func sendFile(ctx context.Context, cfg *Config, path, to string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if err := encodeFileMessage(ctx, session, to, getURL, stanza.ChatMessage); err != nil {
+	if err := encodeFileMessage(ctx, session, to, getURL, stanza.ChatMessage, thread); err != nil {
 		return "", err
 	}
 	return getURL, nil
 }
 
 // sendRoomFile is like sendFile but uploads and posts to cfg.Room.
-func sendRoomFile(ctx context.Context, cfg *Config, path string) (string, error) {
+func sendRoomFile(ctx context.Context, cfg *Config, path, thread string) (string, error) {
 	if cfg.Room == "" {
 		return "", fmt.Errorf("XMPP_ROOM is not set in .env")
 	}
@@ -1024,7 +1166,7 @@ func sendRoomFile(ctx context.Context, cfg *Config, path string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if err := encodeFileMessage(ctx, session, cfg.Room, getURL, stanza.GroupChatMessage); err != nil {
+	if err := encodeFileMessage(ctx, session, cfg.Room, getURL, stanza.GroupChatMessage, thread); err != nil {
 		return "", err
 	}
 	return getURL, nil
@@ -1171,14 +1313,17 @@ func parseForwardedMessage(toks []xml.Token) *incoming {
 		}
 	}
 
-	return &incoming{
+	from := attrVal(archStart.Attr, "from")
+	typ := attrVal(archStart.Attr, "type")
+	m := incoming{
 		Time:          ts,
-		From:          attrVal(archStart.Attr, "from"),
+		From:          from,
 		Body:          body,
 		ID:            attrVal(archStart.Attr, "id"),
-		Type:          attrVal(archStart.Attr, "type"),
+		Type:          typ,
 		AttachmentURL: attachmentURL,
-	}
+	}.withMeta(parseMessageMeta(rest[1:], from, typ))
+	return &m
 }
 
 // fetchDirectHistorySince queries the account's own XEP-0313 message archive
