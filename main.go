@@ -1245,20 +1245,26 @@ func cmdListen(args []string) error {
 	// user activity. Persisted activity from another invocation takes priority.
 	started := time.Now()
 	activityFn := func() time.Time { return lastActivity(started, time.Now) }
+	return listenLoop(ctx, cfg.JID, status, func(onConnected func(*xmpp.Session)) error {
+		return listen(ctx, cfg, func(m incoming) {
+			state.process(ctx, m)
+		}, onConnected, claudePresence, activityFn, activityEnabled)
+	})
+}
+
+func listenLoop(ctx context.Context, jid string, status listenStatus, attempt func(func(*xmpp.Session)) error) error {
 	backoff := newReconnectBackoff()
 	everConnected := false
 	for {
 		var connectedAt time.Time
-		err := listen(ctx, cfg, func(m incoming) {
-			state.process(ctx, m)
-		}, listenConnected(status, cfg.JID, &everConnected, &connectedAt), claudePresence, activityFn, activityEnabled)
+		err := attempt(listenConnected(status, jid, &everConnected, &connectedAt))
 		if ctx.Err() != nil {
 			logf(os.Stderr, "listen daemon stopping: %v", context.Cause(ctx))
 			return nil
 		}
 		if shouldGiveUp(err, everConnected) {
-			logf(os.Stderr, "listen daemon exiting: server rejected the credentials for %s: %v", cfg.JID, err)
-			return fmt.Errorf("authentication failed for %s: %w", cfg.JID, err)
+			logf(os.Stderr, "listen daemon exiting: server rejected the credentials for %s: %v", jid, err)
+			return fmt.Errorf("authentication failed for %s: %w", jid, err)
 		}
 		if !connectedAt.IsZero() && time.Since(connectedAt) >= stableSession {
 			backoff.Reset()

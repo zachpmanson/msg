@@ -86,6 +86,16 @@ func proxyDial(ctx context.Context, target string) (net.Conn, error) {
 		return nil, fmt.Errorf("connecting to proxy %s: %w", proxyAddr, err)
 	}
 
+	// Bound the proxy handshake as well as the TCP dial.
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: target},
@@ -124,22 +134,6 @@ type bufConn struct {
 
 func (c *bufConn) Read(b []byte) (int, error) { return c.r.Read(b) }
 
-// dialWithDeadline dials target and leaves a connectTimeout deadline on the
-// connection, which the caller clears once the stream is negotiated.
-func dialWithDeadline(ctx context.Context, target string) (net.Conn, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, connectTimeout)
-	defer cancel()
-	conn, err := proxyDial(dialCtx, target)
-	if err != nil {
-		return nil, err
-	}
-	if err := conn.SetDeadline(time.Now().Add(connectTimeout)); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return conn, nil
-}
-
 // connect dials and negotiates an XMPP client session for the given account.
 func connect(ctx context.Context, cfg *Config) (*xmpp.Session, jid.JID, error) {
 	j, err := jid.Parse(cfg.JID)
@@ -148,95 +142,77 @@ func connect(ctx context.Context, cfg *Config) (*xmpp.Session, jid.JID, error) {
 	}
 
 	features := []xmpp.StreamFeature{
-		xmpp.StartTLS(&tls.Config{ServerName: j.Domain().String()}),
 		xmpp.SASL("", cfg.Password, sasl.ScramSha256Plus, sasl.ScramSha256, sasl.ScramSha1Plus, sasl.ScramSha1, sasl.Plain),
 		xmpp.BindResource(),
 	}
 
-	// WebSocket path: use wss:// URL when XMPP_WEBSOCKET_URL is set.
-	// We establish TCP→proxy→TLS manually so we can force HTTP/1.1 via TLS
-	// ALPN. Many proxies negotiate HTTP/2 by default, and WebSocket upgrade
-	// (101 Switching Protocols) is not supported over HTTP/2.
+	target := cfg.Server
+	if target == "" {
+		target = net.JoinHostPort(j.Domain().String(), "5222")
+	}
+	var wsURL *url.URL
 	if cfg.WebSocket != "" {
-		wsURL, err := url.Parse(cfg.WebSocket)
+		wsURL, err = url.Parse(cfg.WebSocket)
 		if err != nil {
 			return nil, jid.JID{}, fmt.Errorf("parsing XMPP_WEBSOCKET_URL: %w", err)
 		}
-		host := wsURL.Hostname()
 		port := wsURL.Port()
 		if port == "" {
 			port = "443"
 		}
-
-		// 1. TCP (possibly through an HTTP CONNECT proxy).
-		rawConn, err := dialWithDeadline(ctx, host+":"+port)
-		if err != nil {
-			return nil, jid.JID{}, fmt.Errorf("tcp dial for websocket: %w", err)
-		}
-
-		// 2. TLS with http/1.1 forced via ALPN.
-		tlsConn := tls.Client(rawConn, &tls.Config{
-			ServerName: host,
-			NextProtos: []string{"http/1.1"},
-		})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			rawConn.Close()
-			return nil, jid.JID{}, fmt.Errorf("tls handshake for websocket: %w", err)
-		}
-
-		// 3. WebSocket upgrade + XMPP session on the TLS conn.
-		// TLS is already provided by wss://, so omit StartTLS from features.
-		wsFeatures := []xmpp.StreamFeature{
-			xmpp.SASL("", cfg.Password, sasl.ScramSha256Plus, sasl.ScramSha256, sasl.ScramSha1Plus, sasl.ScramSha1, sasl.Plain),
-			xmpp.BindResource(),
-		}
-
-		// Perform the WebSocket handshake on our pre-established TLS connection.
-		origin := "https://" + host
-		wsCfg, err := xnetws.NewConfig(cfg.WebSocket, origin)
-		if err != nil {
-			tlsConn.Close()
-			return nil, jid.JID{}, fmt.Errorf("websocket config: %w", err)
-		}
-		wsCfg.Protocol = []string{websocket.WSProtocol}
-		wsConn, err := xnetws.NewClient(wsCfg, tlsConn)
-		if err != nil {
-			tlsConn.Close()
-			return nil, jid.JID{}, fmt.Errorf("websocket handshake: %w", err)
-		}
-
-		// Call xmpp.NewSession directly with xmpp.Secure explicitly set.
-		// websocket.NewSession auto-detects secure by checking
-		// LocalAddr().Scheme == "wss", but LocalAddr() returns the Origin
-		// URL ("https://..."), so the check fails. We set the bit ourselves.
-		n := websocket.Negotiator(func(*xmpp.Session, *xmpp.StreamConfig) xmpp.StreamConfig {
-			return xmpp.StreamConfig{Features: wsFeatures}
-		})
-		session, err := xmpp.NewSession(ctx, j.Domain(), j, wsConn, xmpp.Secure, n)
-		if err != nil {
-			wsConn.Close()
-			return nil, jid.JID{}, fmt.Errorf("websocket/xmpp session: %w", err)
-		}
-		rawConn.SetDeadline(time.Time{})
-		return session, j, nil
+		target = net.JoinHostPort(wsURL.Hostname(), port)
 	}
 
-	target := cfg.Server
-	if target == "" {
-		target = j.Domain().String() + ":5222"
-	}
-
-	conn, err := dialWithDeadline(ctx, target)
+	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	raw, err := proxyDial(ctx, target)
 	if err != nil {
 		return nil, jid.JID{}, fmt.Errorf("dialing %s: %w", target, err)
 	}
-	session, err := xmpp.NewClientSession(ctx, j, conn, features...)
+	session, err := negotiateTransport(ctx, raw, func(ctx context.Context, conn net.Conn) (*xmpp.Session, error) {
+		if wsURL == nil {
+			tcpFeatures := append([]xmpp.StreamFeature{xmpp.StartTLS(&tls.Config{ServerName: j.Domain().String()})}, features...)
+			return xmpp.NewClientSession(ctx, j, conn, tcpFeatures...)
+		}
+
+		wsConn, err := upgradeWebSocket(ctx, conn, wsURL)
+		if err != nil {
+			return nil, err
+		}
+		// Already secured by TLS. websocket.NewSession cannot infer that
+		// from LocalAddr(), which returns the https:// Origin, not the wss:// URL.
+		n := websocket.Negotiator(func(*xmpp.Session, *xmpp.StreamConfig) xmpp.StreamConfig {
+			return xmpp.StreamConfig{Features: features}
+		})
+		session, err := xmpp.NewSession(ctx, j.Domain(), j, wsConn, xmpp.Secure, n)
+		if err != nil {
+			return nil, fmt.Errorf("websocket/xmpp session: %w", err)
+		}
+		return session, nil
+	})
 	if err != nil {
-		conn.Close()
 		return nil, jid.JID{}, err
 	}
-	conn.SetDeadline(time.Time{})
 	return session, j, nil
+}
+
+func upgradeWebSocket(ctx context.Context, conn net.Conn, wsURL *url.URL) (*xnetws.Conn, error) {
+	host := wsURL.Hostname()
+	// The WebSocket upgrade requires HTTP/1.1; force it via TLS ALPN.
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: host, NextProtos: []string{"http/1.1"}})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return nil, fmt.Errorf("tls handshake for websocket: %w", err)
+	}
+	wsCfg, err := xnetws.NewConfig(wsURL.String(), "https://"+host)
+	if err != nil {
+		return nil, fmt.Errorf("websocket config: %w", err)
+	}
+	wsCfg.Protocol = []string{websocket.WSProtocol}
+	wsConn, err := xnetws.NewClient(wsCfg, tlsConn)
+	if err != nil {
+		return nil, fmt.Errorf("websocket handshake: %w", err)
+	}
+	return wsConn, nil
 }
 
 // sendMessage connects, sends a single chat message, and disconnects.
@@ -724,6 +700,10 @@ func listen(ctx context.Context, cfg *Config, onMsg func(incoming), onConnected 
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
+	return listenSession(ctx, cfg, session, onMsg, onConnected, presenceFn, activityFn, activityEnabled)
+}
+
+func listenSession(ctx context.Context, cfg *Config, session *xmpp.Session, onMsg func(incoming), onConnected func(*xmpp.Session), presenceFn func() (show, status string), activityFn func() time.Time, activityEnabled bool) error {
 	defer session.Close()
 
 	// connCtx bounds the presence-refresh goroutine to this connection
@@ -766,7 +746,7 @@ func listen(ctx context.Context, cfg *Config, onMsg func(incoming), onConnected 
 					if presenceFn != nil {
 						refreshShow, refreshStatus = presenceFn()
 					}
-					if err := sendPresence(ctx, session, refreshShow, refreshStatus, currentIdle()); err != nil {
+					if err := sendPresence(connCtx, session, refreshShow, refreshStatus, currentIdle()); err != nil {
 						fmt.Fprintf(os.Stderr, "failed to refresh presence: %v\n", err)
 						return
 					}
