@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,22 +40,27 @@ func main() {
 }
 
 func run() (err error) {
-	args, err := extractAccountFlag(os.Args[1:])
-	if err != nil {
-		return err
+	requested, args, accountErr := extractAccountFlag(os.Args[1:])
+	// Resolve help before selecting an account, touching runtime state or
+	// dispatching a command. After --, even --help can be literal message text.
+	if len(args) > 0 && isHelpFlag(args[0]) {
+		usage(os.Stdout)
+		return nil
+	}
+	if wantsCommandHelp(args) {
+		return commandHelp(os.Stdout, args[0])
+	}
+	if accountErr != nil {
+		return accountErr
 	}
 	if len(args) < 1 {
 		usage(os.Stderr)
 		return fmt.Errorf("missing command")
 	}
 
+	account = requested
 	cmd := args[0]
 	args = args[1:]
-	// Help must work even when account configuration is absent or broken.
-	if cmd == "--help" || cmd == "-h" {
-		usage(os.Stdout)
-		return nil
-	}
 	if cmd != "register" {
 		if err := selectAccount(); err != nil {
 			if cmd != "status" && cmd != "stop" {
@@ -68,7 +74,7 @@ func run() (err error) {
 	}
 
 	defer func() {
-		if err != nil || (len(args) > 0 && (args[0] == "--help" || args[0] == "-h")) {
+		if err != nil {
 			return
 		}
 		switch cmd {
@@ -112,6 +118,7 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage:
   msg [--as <account>] <command> ...
   msg --help                    show this help and exit (alias: -h)
+  msg <command> --help          show help for that command and exit (alias: -h)
   msg send "<text>" [to-jid]   send a direct message (defaults to XMPP_TO from .env)
   msg room "<text>"             send a groupchat message to XMPP_ROOM
       --thread <id>             (send, room, send-file, room-file) send in this
@@ -126,6 +133,7 @@ func usage(w io.Writer) {
   msg react <emoji> --room      react to the latest message in XMPP_ROOM, by the
                                  room's stanza-id (sid) when it has one
       --id <id>                 react to this message (sid or id) instead
+  msg disco [target]            list XMPP service discovery items
   msg register <name> [password]
                                  provision a new persona account via ejabberd's
                                  HTTP Admin API (needs XMPP_API_URL/USER/PASSWORD
@@ -175,33 +183,35 @@ connection (legacy .env):
                                    proxy (standard Go env vars)`)
 }
 
-// extractAccountFlag scans args for a leading "--as <name>" or "--as=<name>"
-// flag (in any position), sets the package-level account var, and returns
-// the remaining args with the flag removed.
-func extractAccountFlag(args []string) ([]string, error) {
-	out := make([]string, 0, len(args))
+// extractAccountFlag removes --as <name> or --as=<name> anywhere before --.
+// It leaves help flags and the literal suffix intact, even on a syntax error,
+// so help can take precedence without selecting an account.
+func extractAccountFlag(args []string) (requested string, out []string, err error) {
+	out = make([]string, 0, len(args))
+	var suffix []string
+	if i := slices.Index(args, "--"); i >= 0 {
+		args, suffix = args[:i], args[i:]
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--as":
-			if i+1 >= len(args) {
-				return nil, fmt.Errorf("--as requires a value")
+			if i+1 >= len(args) || isHelpFlag(args[i+1]) {
+				err = fmt.Errorf("--as requires a value")
+				continue
 			}
-			account = args[i+1]
+			requested = args[i+1]
 			i++
 		case strings.HasPrefix(a, "--as="):
-			account = strings.TrimPrefix(a, "--as=")
+			requested = strings.TrimPrefix(a, "--as=")
 		default:
 			out = append(out, a)
 		}
 	}
-	if account == "" {
-		return out, nil
+	if err == nil && strings.ContainsAny(requested, "/.") {
+		err = fmt.Errorf("--as %q: account name must not contain '/' or '.'", requested)
 	}
-	if strings.ContainsAny(account, "/.") {
-		return nil, fmt.Errorf("--as %q: account name must not contain '/' or '.'", account)
-	}
-	return out, nil
+	return requested, append(out, suffix...), err
 }
 
 // takeFlag removes "--name <value>" or "--name=<value>" from args and
@@ -230,14 +240,22 @@ func takeFlag(args []string, name string) (string, []string, error) {
 	return value, out, nil
 }
 
-// messageFlags takes --thread and --reply from args.
+// messageFlags takes --thread and --reply only before --. Arguments after
+// the marker (including flag-looking message bodies) are passed through.
 func messageFlags(args []string) (thread, replyID string, rest []string, err error) {
+	var literal []string
+	if i := slices.Index(args, "--"); i >= 0 {
+		args, literal = args[:i], args[i+1:]
+	}
 	thread, rest, err = takeFlag(args, "--thread")
 	if err != nil {
 		return "", "", nil, err
 	}
 	replyID, rest, err = takeFlag(rest, "--reply")
-	return thread, replyID, rest, err
+	if err != nil {
+		return "", "", nil, err
+	}
+	return thread, replyID, append(rest, literal...), nil
 }
 
 // resolveMessageOpts looks up replyID among the inbox messages from
@@ -291,10 +309,6 @@ func messageRef(m incoming, room bool) string {
 }
 
 func cmdSend(args []string) error {
-	if len(args) >= 1 && (args[0] == "--help" || args[0] == "-h") {
-		fmt.Fprintln(os.Stderr, "usage: msg send [--thread <id>] [--reply <id>] \"<text>\" [to-jid]")
-		return nil
-	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err

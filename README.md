@@ -14,6 +14,16 @@ Supports:
 - JSON structured output
 - registering accounts on ejabberd API
 
+## CLI help
+
+Run `msg --help` for the command list or `msg room --help` for room-specific
+help (`-h` also works). Help does not read account configuration or connect,
+even with `--as <account>` present.
+
+`send` and `room` treat everything after `--` as literal arguments. For example,
+`msg room -- --help` **sends** the text `--help` to the configured room. Put
+options such as `--as`, `--thread` and `--reply` before `--`.
+
 ## Threads, replies and message IDs
 
 `msg check` shows a message's thread and, in a room, the ID the room gave it:
